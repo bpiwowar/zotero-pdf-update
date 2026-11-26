@@ -1,0 +1,9 @@
+pref-title = PDF Update
+pref-tag-uncertain =
+    .label = Tag annotations whose new location is uncertain
+pref-tag-prefix = Tag prefix
+pref-update-notes =
+    .label = Update notes quoting the transferred annotations
+pref-dev-mode =
+    .label = Developer mode (adds “Remove All Annotations” to the item menu)
+pref-help = { $name } { $version } (built { $time })

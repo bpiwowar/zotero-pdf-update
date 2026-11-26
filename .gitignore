@@ -1,0 +1,24 @@
+# dot files
+.DS_Store
+
+# Node.js
+node_modules
+pnpm-lock.yaml
+yarn.lock
+
+# TSC
+tsconfig.tsbuildinfo
+
+# Scaffold
+.env
+.scaffold
+build
+logs
+
+# Local dev profile/data for zotero-plugin serve, local tool state
+.dev
+.claude
+
+
+# CodeGraph index
+.codegraph
