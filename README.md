@@ -95,10 +95,39 @@ npm test               # integration tests inside Zotero (temporary profile)
 npm run lint:check
 ```
 
-Copy `.env.example` to `.env`. On macOS, **set `ZOTERO_PLUGIN_KILL_COMMAND`**
-(e.g. `pkill -9 -f "zotero-pdf-update/(.scaffold/test|.dev)/profile"`):
-the scaffold default kills _every_ Zotero process, including the one with
-your real library.
+Copy `.env.example` to `.env` and set the path to the Zotero binary.
+
+#### Why `.env` sets `ZOTERO_PLUGIN_KILL_COMMAND`
+
+_This only concerns development (`npm start`, `npm test`); the plugin itself
+never stops Zotero._
+
+`npm start` and `npm test` launch a **separate** Zotero instance, with its own
+profile and data directory (`.dev/` or `.scaffold/test/`), so your library is
+never opened by them. When they are done, the build tool
+([zotero-plugin-scaffold](https://github.com/northword/zotero-plugin-scaffold))
+stops that instance — but on macOS its default command is
+
+```sh
+kill -9 $(ps -x | grep zotero)
+```
+
+which force-quits **every** process whose command line contains "zotero",
+including the Zotero you are using at the same time (unsaved edits, e.g. in
+a note being typed, would be lost; the database itself is protected by
+SQLite transactions).
+
+`.env.example` therefore replaces it with a command that only matches the
+instances started with this project's development/test profiles:
+
+```sh
+ZOTERO_PLUGIN_KILL_COMMAND = pkill -9 -f "zotero-pdf-update/(.scaffold/test|.dev)/profile" || true
+```
+
+(`pkill -f` matches the full command line, which contains the `-profile`
+path; `|| true` avoids an error when nothing is left to stop.) On Linux the
+scaffold default (`pkill -9 zotero`) has the same issue, and the same
+override works.
 
 To try the engine on real PDFs (uses Zotero's pdf.js from the installed
 application, `ZOTERO_APP` to override):
