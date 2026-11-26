@@ -1,7 +1,11 @@
 import { assert } from "chai";
 import { PAPER_V1, PAPER_V2 } from "./fixtures/pdfs";
 import { loadDocuments } from "../src/zotero/pdf";
-import { transferAnnotations } from "../src/zotero/transfer";
+import {
+  applyTransfer,
+  prepareTransfer,
+  transferAnnotations,
+} from "../src/zotero/transfer";
 import { DocText, normalizeString } from "../src/core/text";
 import {
   getRectsFromChars,
@@ -217,4 +221,45 @@ describe("annotation transfer", function () {
     assert.equal(report.removedFromTarget, 5);
     assert.lengthOf(v1.getAnnotations(), 5);
   }
+
+  it("applies the review decisions", async function () {
+    // v1 has copies of the annotations (previous test): copy them to v2,
+    // replacing what is there
+    const plan = await prepareTransfer(v1, v2, {
+      mode: "copy",
+      updateNotes: false,
+      tagUncertain: true,
+      tagPrefix: "pdf-update",
+      clearTarget: true,
+    });
+    const byText = (t: string) =>
+      plan.annotations.find((a) => a.oldText?.includes(t))!;
+    const modified = byText("microphone");
+    const removed = byText("forty minutes");
+    assert.notEqual(modified.status, "exact");
+    assert.equal(modified.decision, "review");
+    assert.equal(byText("waltzes").decision, "validate");
+
+    const report = await applyTransfer(
+      plan,
+      new Map([
+        [modified.oldKey, "validate"],
+        [removed.oldKey, "discard"],
+      ]),
+    );
+    assert.equal(report.transferred, 4);
+    assert.equal(report.discarded, 1);
+    const annotations = v2.getAnnotations();
+    assert.lengthOf(annotations, 4);
+    const m = annotations.find((a) =>
+      a.annotationText?.includes("microphone"),
+    )!;
+    assert.isEmpty(
+      m.getTags().filter((t) => t.tag.startsWith("pdf-update:")),
+      "validated annotations have no review tag",
+    );
+    assert.isUndefined(
+      annotations.find((a) => a.annotationText?.includes("forty")),
+    );
+  });
 });

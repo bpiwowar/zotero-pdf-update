@@ -1,6 +1,10 @@
 /**
  * Transfer of the annotations of a PDF attachment to another one (a newer
  * version of the same document), within Zotero.
+ *
+ * Two phases: `prepareTransfer` locates the annotations in the new version
+ * (nothing is modified), then `applyTransfer` saves them according to the
+ * user's decisions (validate / keep for review / discard).
  */
 import { Transferer } from "../core/transfer";
 import { rewriteNoteHTML, type MovedAnnotation } from "../core/notes";
@@ -13,6 +17,13 @@ import type {
 import { loadDocuments } from "./pdf";
 
 export type TransferMode = "move" | "copy";
+
+/**
+ * - validate: transfer, the location was checked (no review tag)
+ * - review: transfer, with a review tag if the location is uncertain
+ * - discard: do not transfer (in move mode, it stays on the old PDF)
+ */
+export type Decision = "validate" | "review" | "discard";
 
 export interface TransferOptions {
   /** Move the annotations (keeping their keys) or copy them */
@@ -38,17 +49,36 @@ export interface TransferredAnnotation {
   newPage?: string;
   oldText?: string;
   newText?: string;
+  comment?: string;
+  color?: string;
   message?: string;
   oldExcerpt?: Excerpt;
   newExcerpt?: Excerpt;
+  /** Default decision (from the status) */
+  decision?: Decision;
+}
+
+export interface TransferPlan {
+  source: Zotero.Item;
+  target: Zotero.Item;
+  options: TransferOptions;
+  annotations: TransferredAnnotation[];
+  /** old key → annotation item and its new location */
+  results: Map<string, { item: Zotero.Item; result: TransferResult }>;
 }
 
 export interface TransferReport {
   source: Zotero.Item;
   target: Zotero.Item;
-  annotations: TransferredAnnotation[];
+  annotations: (TransferredAnnotation & { decision?: Decision })[];
+  transferred: number;
+  discarded: number;
   notesUpdated: number;
   removedFromTarget: number;
+}
+
+export function defaultDecision(status: MatchStatus): Decision {
+  return status === "exact" ? "validate" : "review";
 }
 
 const TYPES = new Set([
@@ -80,11 +110,12 @@ export async function removeAnnotations(attachment: Zotero.Item) {
   return ids.length;
 }
 
-export async function transferAnnotations(
+/** Locates the annotations in the new version, without saving anything */
+export async function prepareTransfer(
   source: Zotero.Item,
   target: Zotero.Item,
   options: TransferOptions,
-): Promise<TransferReport> {
+): Promise<TransferPlan> {
   const progress = options.onProgress ?? (() => {});
   if (!source.isPDFAttachment() || !target.isPDFAttachment()) {
     throw new Error("Both items must be PDF attachments");
@@ -96,29 +127,22 @@ export async function transferAnnotations(
     throw new Error("The target library is read-only");
   }
 
-  let removedFromTarget = 0;
-  if (options.clearTarget) {
-    removedFromTarget = await removeAnnotations(target);
-  }
-
-  const report: TransferReport = {
+  const plan: TransferPlan = {
     source,
     target,
+    options,
     annotations: [],
-    notesUpdated: 0,
-    removedFromTarget,
+    results: new Map(),
   };
-
-  const items = source.getAnnotations();
   const toTransfer: Zotero.Item[] = [];
-  for (const item of items) {
+  for (const item of source.getAnnotations()) {
     const skip = item.annotationIsExternal
       ? "Stored in the PDF file (not a Zotero annotation)"
       : !TYPES.has(item.annotationType)
         ? `Unsupported type ${item.annotationType}`
         : null;
     if (skip) {
-      report.annotations.push({
+      plan.annotations.push({
         oldKey: item.key,
         type: item.annotationType,
         status: "skipped",
@@ -131,7 +155,7 @@ export async function transferAnnotations(
       toTransfer.push(item);
     }
   }
-  if (!toTransfer.length) return report;
+  if (!toTransfer.length) return plan;
 
   progress("Reading the PDF files…", 0);
   const [oldData, newData] = await loadDocuments(
@@ -139,94 +163,147 @@ export async function transferAnnotations(
     (file, page, total) =>
       progress(
         `Reading ${file ? "new" : "old"} PDF (page ${page}/${total})…`,
-        Math.round(((file + page / total) / 2) * 60),
+        Math.round(((file + page / total) / 2) * 80),
       ),
   );
-  progress("Aligning the two versions…", 60);
+  progress("Aligning the two versions…", 80);
   const transferer = new Transferer(oldData, newData);
 
-  progress("Locating the annotations…", 70);
-  const results = new Map<string, TransferResult>();
+  progress("Locating the annotations…", 90);
   for (const item of toTransfer) {
-    results.set(item.key, transferer.transfer(toInput(item)));
+    const r = transferer.transfer(toInput(item));
+    plan.results.set(item.key, { item, result: r });
+    plan.annotations.push({
+      oldKey: item.key,
+      type: item.annotationType,
+      status: r.status,
+      score: r.score,
+      oldPage: item.annotationPageLabel ?? "",
+      newPage: r.pageLabel,
+      oldText: item.annotationText ?? undefined,
+      newText: r.text,
+      comment: item.annotationComment ?? undefined,
+      color: item.annotationColor ?? undefined,
+      message: r.message,
+      oldExcerpt: r.oldExcerpt,
+      newExcerpt: r.newExcerpt,
+      decision: defaultDecision(r.status),
+    });
+  }
+  progress("Done", 100);
+  return plan;
+}
+
+/**
+ * Saves the transferred annotations
+ * @param decisions old key → decision (default: from the status)
+ */
+export async function applyTransfer(
+  plan: TransferPlan,
+  decisions: Map<string, Decision> = new Map(),
+): Promise<TransferReport> {
+  const { source, target, options } = plan;
+  const progress = options.onProgress ?? (() => {});
+  const report: TransferReport = {
+    source,
+    target,
+    annotations: [],
+    transferred: 0,
+    discarded: 0,
+    notesUpdated: 0,
+    removedFromTarget: 0,
+  };
+  if (options.clearTarget) {
+    progress("Removing the annotations of the new version…", 0);
+    report.removedFromTarget = await removeAnnotations(target);
   }
 
-  progress("Saving…", 85);
+  progress("Saving…", 10);
   const moved = new Map<string, MovedAnnotation>();
+  const tags = ["fuzzy", "weak", "unmatched"].map(
+    (s) => `${options.tagPrefix}:${s}`,
+  );
   // One transaction per annotation (like Zotero.Annotations.saveFromJSON):
   // saving new annotations inside a single outer transaction can deadlock
-  {
-    for (const item of toTransfer) {
-      const r = results.get(item.key)!;
-      const annotation =
-        options.mode === "move" ? item : copyAnnotation(item, target);
-      annotation.parentID = target.id;
-      annotation.annotationPosition = JSON.stringify(r.position);
-      annotation.annotationSortIndex = r.sortIndex;
-      if (r.pageLabel !== undefined) {
-        annotation.annotationPageLabel = r.pageLabel;
-      }
-      if (
-        r.text !== undefined &&
-        ["highlight", "underline"].includes(item.annotationType)
-      ) {
-        annotation.annotationText = r.text;
-      }
-      if (options.tagUncertain) {
-        for (const s of ["fuzzy", "weak", "unmatched"]) {
-          annotation.removeTag(`${options.tagPrefix}:${s}`);
-        }
-        if (r.status !== "exact") {
-          annotation.addTag(`${options.tagPrefix}:${r.status}`);
-        }
-      }
-      await annotation.saveTx({ skipSelect: true } as any);
-      moved.set(item.key, {
-        newKey: annotation.key,
-        position: r.position,
-        oldPageLabel: item.annotationPageLabel,
-        pageLabel: r.pageLabel,
-      });
-      report.annotations.push({
-        oldKey: item.key,
-        newKey: annotation.key,
-        type: item.annotationType,
-        status: r.status,
-        score: r.score,
-        oldPage: moved.get(item.key)!.oldPageLabel ?? "",
-        newPage: r.pageLabel,
-        oldText: toInput(item).text,
-        newText: r.text,
-        message: r.message,
-        oldExcerpt: r.oldExcerpt,
-        newExcerpt: r.newExcerpt,
-      });
+  for (const entry of plan.annotations) {
+    const planned = plan.results.get(entry.oldKey);
+    if (!planned) {
+      report.annotations.push(entry);
+      continue;
     }
+    const { item, result: r } = planned;
+    const decision = decisions.get(entry.oldKey) ?? defaultDecision(r.status);
+    if (decision === "discard") {
+      report.discarded++;
+      report.annotations.push({ ...entry, decision });
+      continue;
+    }
+    const annotation =
+      options.mode === "move" ? item : copyAnnotation(item, target);
+    annotation.parentID = target.id;
+    annotation.annotationPosition = JSON.stringify(r.position);
+    annotation.annotationSortIndex = r.sortIndex;
+    if (r.pageLabel !== undefined) {
+      annotation.annotationPageLabel = r.pageLabel;
+    }
+    if (
+      r.text !== undefined &&
+      ["highlight", "underline"].includes(item.annotationType)
+    ) {
+      annotation.annotationText = r.text;
+    }
+    // Validated annotations never keep a review tag
+    for (const tag of tags) annotation.removeTag(tag);
+    if (decision === "review" && options.tagUncertain && r.status !== "exact") {
+      annotation.addTag(`${options.tagPrefix}:${r.status}`);
+    }
+    await annotation.saveTx({ skipSelect: true } as any);
+    moved.set(item.key, {
+      newKey: annotation.key,
+      position: r.position,
+      oldPageLabel: entry.oldPage,
+      pageLabel: r.pageLabel,
+    });
+    report.transferred++;
+    report.annotations.push({ ...entry, newKey: annotation.key, decision });
   }
 
   // Images of image/ink annotations must be rendered again
-  progress("Rendering images…", 90);
-  for (const item of toTransfer) {
-    if (["image", "ink"].includes(item.annotationType)) {
-      const key = moved.get(item.key)!.newKey;
+  progress("Rendering images…", 70);
+  for (const [oldKey, m] of moved) {
+    const type = plan.results.get(oldKey)!.item.annotationType;
+    if (["image", "ink"].includes(type)) {
       await Zotero.Annotations.removeCacheImage({
         libraryID: target.libraryID,
-        key,
+        key: m.newKey,
       });
     }
   }
-  try {
-    await Zotero.PDFWorker.renderAttachmentAnnotations(target.id);
-  } catch (e) {
-    Zotero.logError(e as Error);
+  if (moved.size) {
+    try {
+      await Zotero.PDFWorker.renderAttachmentAnnotations(target.id);
+    } catch (e) {
+      Zotero.logError(e as Error);
+    }
   }
 
-  if (options.updateNotes) {
-    progress("Updating notes…", 95);
+  if (options.updateNotes && moved.size) {
+    progress("Updating notes…", 85);
     report.notesUpdated = await updateNotes(source, target, moved);
   }
   progress("Done", 100);
   return report;
+}
+
+/** prepareTransfer + applyTransfer with the default decisions */
+export async function transferAnnotations(
+  source: Zotero.Item,
+  target: Zotero.Item,
+  options: TransferOptions,
+  decisions?: Map<string, Decision>,
+): Promise<TransferReport> {
+  const plan = await prepareTransfer(source, target, options);
+  return applyTransfer(plan, decisions);
 }
 
 function copyAnnotation(item: Zotero.Item, target: Zotero.Item): Zotero.Item {

@@ -138,6 +138,7 @@ export class Aligner {
     if (!pattern.trim().length) return null;
     const expected = this.project(start);
     const candidates: Located[] = [];
+    const bounds = this.wordBounds(start, end);
 
     // 1. Exact occurrences
     const text = this.newDoc.text;
@@ -151,32 +152,78 @@ export class Aligner {
     }
     exact.sort((a, b) => Math.abs(a - expected) - Math.abs(b - expected));
     for (const i of exact.slice(0, MAX_EXACT_CANDIDATES)) {
-      const ctx = this.contextSim(start, end, i, i + pattern.length);
+      // An occurrence within a longer word is extended to the full word
+      // (unless the original selection also cut the word)
+      const [s, e] = this.snapToWords(i, i + pattern.length, bounds);
+      const textSim =
+        s === i && e === i + pattern.length
+          ? 1
+          : similarity(pattern, text.slice(s, e));
+      const ctx = this.contextSim(start, end, s, e);
       candidates.push({
-        start: i,
-        end: i + pattern.length,
-        textSim: 1,
+        start: s,
+        end: e,
+        textSim,
         contextSim: ctx,
-        score: this.score(1, ctx, this.distancePenalty(i, expected)),
+        score: this.score(textSim, ctx, this.distancePenalty(s, expected)),
       });
     }
 
     // 2. Approximate match around the expected location
     const best = maxBy(candidates);
-    if (!best || best.contextSim < 0.8) {
+    if (!best || best.textSim < 1 || best.contextSim < 0.8) {
       const fuzzy = this.fuzzyLocate(start, end, expected);
       if (fuzzy) candidates.push(fuzzy);
+      // The text may have moved (e.g. reordered sections), far from the
+      // projected location: also search where exact pieces of it are found
+      for (const seed of this.seedLocations(pattern, expected)) {
+        const f = this.fuzzyLocate(start, end, seed, expected);
+        if (f) candidates.push(f);
+      }
     }
     return maxBy(candidates);
   }
 
+  /**
+   * Likely start positions of a pattern in the new text, from the unique
+   * exact occurrences of pieces of it (only those far from `expected`)
+   */
+  private seedLocations(pattern: string, expected: number): number[] {
+    const SEED = 20;
+    if (pattern.length < SEED * 2) return [];
+    const text = this.newDoc.text;
+    const votes = new Map<number, number>();
+    const step = Math.max(SEED, Math.floor(pattern.length / 12));
+    for (let k = 0; k + SEED <= pattern.length; k += step) {
+      const piece = pattern.slice(k, k + SEED);
+      const i = text.indexOf(piece);
+      if (i < 0 || text.indexOf(piece, i + 1) >= 0) continue;
+      // Bucket the implied start positions
+      const pos = Math.round((i - k) / 50) * 50;
+      votes.set(pos, (votes.get(pos) ?? 0) + 1);
+    }
+    const slack = Math.round(pattern.length * 0.5) + 600;
+    return [...votes.entries()]
+      .filter(([pos, v]) => v >= 2 && Math.abs(pos - expected) > slack / 2)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([pos]) => pos);
+  }
+
+  /**
+   * @param expected where to search
+   * @param projected the location expected from the alignment (for the
+   * distance penalty; defaults to `expected`)
+   */
   private fuzzyLocate(
     start: number,
     end: number,
     expected: number,
+    projected = expected,
   ): Located | null {
     const pattern = this.oldDoc.text.slice(start, end);
     const text = this.newDoc.text;
+    const bounds = this.wordBounds(start, end);
     const slack = Math.round(pattern.length * 0.5) + 600;
     let nStart: number;
     let nEnd: number;
@@ -201,7 +248,10 @@ export class Aligner {
         expected + PIECE + slack,
         expected,
       );
-      const expectedEnd = this.project(end - PIECE);
+      const expectedEnd =
+        projected === expected
+          ? this.project(end - PIECE)
+          : expected + pattern.length - PIECE;
       const t = fuzzySearch(
         tail,
         text,
@@ -225,6 +275,8 @@ export class Aligner {
         ? approxSimilarity(pattern, found)
         : similarity(pattern, found);
     };
+    const charStart = nStart;
+    const charEnd = nEnd;
     const spans: [number, number][] = [];
     const [s1, e1] = this.snapToWords(nStart, nEnd);
     spans.push(this.trimUnaligned(pattern, s1, e1));
@@ -245,13 +297,38 @@ export class Aligner {
       }
     }
     if (textSim < 0) return null;
+    // The original selection started/ended within a word: keep the
+    // character-level boundary if it falls within the first/last word
+    if (
+      !bounds.start &&
+      charStart > nStart &&
+      !text.slice(nStart, charStart).includes(" ")
+    ) {
+      nStart = charStart;
+    }
+    if (
+      !bounds.end &&
+      charEnd < nEnd &&
+      !text.slice(charEnd, nEnd).includes(" ")
+    ) {
+      nEnd = charEnd;
+    }
+    if (nStart !== charStart || nEnd !== charEnd) {
+      textSim = Math.max(textSim, sim(nStart, nEnd));
+    }
     const ctx = this.contextSim(start, end, nStart, nEnd);
     return {
       start: nStart,
       end: nEnd,
       textSim,
       contextSim: ctx,
-      score: this.score(textSim, ctx, this.distancePenalty(nStart, expected)),
+      score: this.score(
+        textSim,
+        ctx,
+        projected === expected
+          ? this.distancePenalty(nStart, expected)
+          : this.distancePenalty(nStart, projected) / 2,
+      ),
     };
   }
 
@@ -275,28 +352,68 @@ export class Aligner {
       pattern.split(" "),
       words.map((w) => w.text),
     );
+    const tokens = pattern.split(" ");
     let first = Infinity;
     let last = -1;
-    for (const j of map) {
-      if (j >= 0) {
-        first = Math.min(first, j);
-        last = Math.max(last, j);
-      }
-    }
+    let pFirst = -1;
+    let pLast = -1;
+    map.forEach((j, k) => {
+      if (j < 0) return;
+      if (j < first) [first, pFirst] = [j, k];
+      if (j > last) [last, pLast] = [j, k];
+    });
     if (last < 0) return [start, end];
+    // Keep edge words that are modified versions of the pattern's edge
+    // words (e.g. "slow" → "slower")
+    for (let k = pFirst - 1; k >= 0 && first > 0; k--) {
+      if (!similarWords(tokens[k], words[first - 1].text)) break;
+      first--;
+    }
+    for (let k = pLast + 1; k < tokens.length && last < words.length - 1; k++) {
+      if (!similarWords(tokens[k], words[last + 1].text)) break;
+      last++;
+    }
     return [words[first].start, words[last].end];
   }
 
-  /** Extend a range so that it does not cut words */
-  private snapToWords(start: number, end: number): [number, number] {
+  /** Whether an old text range starts/ends at word boundaries */
+  private wordBounds(start: number, end: number) {
+    const text = this.oldDoc.text;
+    return {
+      start: start === 0 || text[start - 1] === " ",
+      end: end === text.length || text[end] === " ",
+    };
+  }
+
+  /**
+   * Extends a range so that it does not cut words (on the sides where
+   * `bounds` is true)
+   */
+  private snapToWords(
+    start: number,
+    end: number,
+    bounds = { start: true, end: true },
+  ): [number, number] {
     const text = this.newDoc.text;
-    while (start > 0 && text[start - 1] !== " " && text[start] !== " ") start--;
+    if (bounds.start) {
+      while (start > 0 && text[start - 1] !== " " && text[start] !== " ")
+        start--;
+    }
     while (start < end && text[start] === " ") start++;
-    while (end < text.length && text[end] !== " " && text[end - 1] !== " ")
-      end++;
+    if (bounds.end) {
+      while (end < text.length && text[end] !== " " && text[end - 1] !== " ")
+        end++;
+    }
     while (end > start && text[end - 1] === " ") end--;
     return [start, end];
   }
+}
+
+function similarWords(a: string, b: string) {
+  if (a.length >= 3 && b.length >= 3 && (a.startsWith(b) || b.startsWith(a))) {
+    return true;
+  }
+  return similarity(a, b) >= 0.5;
 }
 
 function maxBy(xs: Located[]): Located | null {

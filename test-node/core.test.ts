@@ -234,6 +234,65 @@ describe("highlights", () => {
   });
 });
 
+describe("word boundaries", () => {
+  function partial(
+    doc: DocumentData,
+    phrase: string,
+    from: number,
+    to: number,
+  ): AnnotationInput {
+    // Highlight of phrase[from:to] (may cut words)
+    const t = new DocText(doc);
+    const norm = normalizeString(phrase);
+    const i = t.text.indexOf(norm);
+    const [g0, g1] = t.gidRange(i + from, i + to)!;
+    const chars = [];
+    for (let g = g0; g <= g1; g++) chars.push(t.char(g));
+    return {
+      key: "W",
+      type: "highlight",
+      text: getTextFromChars(chars),
+      position: { pageIndex: 0, rects: getRectsFromChars(chars) },
+    };
+  }
+
+  it("extends an occurrence found within a longer word", () => {
+    const v1 = layout([
+      { text: P1 },
+      { text: "This is the art of turnip listening." },
+    ]).doc;
+    const v2 = layout([
+      { text: P1 },
+      { text: "This is the heart of turnip listening." },
+    ]).doc;
+    const r = new Transferer(v1, v2).transfer(highlight(v1, "art"));
+    assert.equal(r.text, "heart");
+    assert.notEqual(r.status, "exact");
+  });
+
+  it("matches full words when the text changed", () => {
+    const v1 = layout([{ text: P1 }]).doc;
+    const v2 = layout([
+      { text: P1.replace("slow waltzes", "slower waltzes") },
+    ]).doc;
+    const r = new Transferer(v1, v2).transfer(
+      highlight(v1, "slow waltzes over energetic"),
+    );
+    assert.equal(r.text, "slower waltzes over energetic");
+  });
+
+  it("keeps a selection that cut words", () => {
+    const v1 = layout([{ text: P1 }]).doc;
+    const v2 = layout([{ text: P4 }, { text: P1 }], { width: 250 }).doc;
+    const phrase = "carefully orchestrated melodies";
+    const a = partial(v1, phrase, 4, 21); // "fully orchestrate"
+    assert.equal(a.text, "fully orchestrate");
+    const r = new Transferer(v1, v2).transfer(a);
+    assert.equal(r.text, a.text);
+    assert.equal(r.status, "exact");
+  });
+});
+
 describe("regions", () => {
   const fig = {
     height: 120,

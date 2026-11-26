@@ -2,10 +2,13 @@ import { config } from "../../package.json";
 import { getString } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
 import {
+  applyTransfer,
+  prepareTransfer,
   removeAnnotations,
-  transferAnnotations,
+  type Decision,
   type TransferMode,
-  type TransferReport,
+  type TransferPlan,
+  type TransferredAnnotation,
 } from "../zotero/transfer";
 import type { Excerpt } from "../core/types";
 
@@ -270,14 +273,43 @@ async function runTransfer(
   })
     .createLine({ text: getString("progress-start"), progress: 0 })
     .show();
+  const onProgress = (text: string, progress: number) =>
+    popup.changeLine({ text, progress });
   try {
-    const report = await transferAnnotations(source, target, {
+    const plan = await prepareTransfer(source, target, {
       ...opts,
       tagPrefix: (getPref("tagPrefix") as string) || "pdf-update",
-      onProgress: (text, progress) => popup.changeLine({ text, progress }),
+      onProgress,
     });
     popup.close();
-    showReport(report);
+
+    const review = await reviewDialog(plan);
+    if (!review) return;
+
+    const applying = new ztoolkit.ProgressWindow(config.addonName, {
+      closeOnClick: true,
+      closeTime: -1,
+    })
+      .createLine({ text: getString("progress-saving"), progress: 0 })
+      .show();
+    plan.options.onProgress = (text, progress) =>
+      applying.changeLine({ text, progress });
+    const report = await applyTransfer(plan, review.decisions);
+    applying.changeLine({
+      text: getString("progress-done", {
+        args: {
+          transferred: report.transferred,
+          discarded: report.discarded,
+          notes: report.notesUpdated,
+        },
+      }),
+      type: "success",
+      progress: 100,
+    });
+    applying.startCloseTimer(8000);
+    if (review.open && report.transferred) {
+      Zotero.Reader.open(target.id);
+    }
   } catch (e) {
     Zotero.logError(e as Error);
     popup.changeLine({
@@ -289,18 +321,28 @@ async function runTransfer(
   }
 }
 
-// ---------------------------------------------------------------- report
+// ---------------------------------------------------------------- review
 
 const STATUS_ORDER = ["unmatched", "weak", "fuzzy", "skipped", "exact"];
+const STATUS_COLOR: Record<string, string> = {
+  exact: "green",
+  fuzzy: "darkorange",
+  weak: "red",
+  unmatched: "red",
+  skipped: "gray",
+};
 
-/** "Old: …before **match** after…" */
-function excerptLine(label: string, ex?: Excerpt) {
-  const span = (text: string, styles: Record<string, string> = {}) => ({
+function span(text: string, styles: Record<string, string> = {}) {
+  return {
     tag: "span",
     namespace: "html",
     properties: { textContent: text },
     styles,
-  });
+  };
+}
+
+/** "Old: …before **match** after…" */
+function excerptLine(label: string, ex?: Excerpt) {
   const trim = (s: string, n: number, start: boolean) =>
     s.length <= n ? s : start ? "…" + s.slice(-n) : s.slice(0, n) + "…";
   return {
@@ -323,38 +365,63 @@ function excerptLine(label: string, ex?: Excerpt) {
   };
 }
 
-function showReport(report: TransferReport) {
-  const counts: Record<string, number> = {};
-  for (const a of report.annotations) {
-    counts[a.status] = (counts[a.status] ?? 0) + 1;
-  }
-  const summary = STATUS_ORDER.filter((s) => counts[s])
-    .map((s) => `${getString(`status-${s}` as any)}: ${counts[s]}`)
-    .join(" · ");
-  const sorted = report.annotations
+/**
+ * Shows where each annotation would go and lets the user validate or
+ * discard it. Returns null if cancelled.
+ */
+async function reviewDialog(
+  plan: TransferPlan,
+): Promise<{ decisions: Map<string, Decision>; open: boolean } | null> {
+  const rows = plan.annotations
     .slice()
     .sort(
       (a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status),
     );
-  const cell = (text: string, extra: Record<string, string> = {}) => ({
+  const counts: Record<string, number> = {};
+  for (const a of rows) counts[a.status] = (counts[a.status] ?? 0) + 1;
+  const summary = STATUS_ORDER.filter((s) => counts[s])
+    .map((s) => `${getString(`status-${s}` as any)}: ${counts[s]}`)
+    .join(" · ");
+
+  const data: Record<string, any> = {};
+  const bind = (i: number) => `decision_${i}`;
+  rows.forEach((a, i) => {
+    if (a.decision) data[bind(i)] = a.decision;
+  });
+
+  const cell = (children: any[], styles: Record<string, string> = {}) => ({
     tag: "td",
     namespace: "html",
-    properties: { textContent: text },
-    styles: { padding: "2px 6px", verticalAlign: "top", ...extra },
+    styles: { padding: "4px 6px", verticalAlign: "top", ...styles },
+    children,
+  });
+  const decisionSelect = (a: TransferredAnnotation, i: number) => ({
+    tag: "select",
+    namespace: "html",
+    classList: ["pu-decision"],
+    attributes: {
+      "data-bind": bind(i),
+      "data-prop": "value",
+      "data-status": a.status,
+    },
+    children: (["validate", "review", "discard"] as Decision[]).map((d) =>
+      option(d, getString(`decision-${d}` as any), d === a.decision),
+    ),
   });
   const short = (s?: string) =>
-    s ? (s.length > 140 ? s.slice(0, 140) + "…" : s) : "";
+    s ? (s.length > 200 ? s.slice(0, 200) + "…" : s) : "";
+
   const table = {
     tag: "table",
     namespace: "html",
-    styles: { borderCollapse: "collapse", fontSize: "0.9em" },
+    styles: { borderCollapse: "collapse", fontSize: "0.9em", width: "100%" },
     children: [
       {
         tag: "tr",
         namespace: "html",
         children: [
+          "report-decision",
           "report-status",
-          "report-type",
           "report-page",
           "report-text",
         ].map((k) => ({
@@ -364,85 +431,111 @@ function showReport(report: TransferReport) {
           styles: { textAlign: "left", padding: "2px 6px" },
         })),
       },
-      ...sorted.map((a) => ({
+      ...rows.map((a, i) => ({
         tag: "tr",
         namespace: "html",
         styles: { borderTop: "1px solid rgba(128,128,128,0.3)" },
         children: [
+          cell(a.status === "skipped" ? [span("–")] : [decisionSelect(a, i)]),
           cell(
-            getString(`status-${a.status}` as any) +
-              (a.status === "skipped"
-                ? ""
-                : ` (${Math.round(a.score * 100)}%)`),
-            {
-              whiteSpace: "nowrap",
-              color:
-                a.status === "exact"
-                  ? "green"
-                  : a.status === "fuzzy"
-                    ? "darkorange"
-                    : a.status === "skipped"
-                      ? "gray"
-                      : "red",
-            },
-          ),
-          cell(a.type),
-          cell(`${a.oldPage} → ${a.newPage ?? "–"}`, { whiteSpace: "nowrap" }),
-          {
-            tag: "td",
-            namespace: "html",
-            styles: { padding: "2px 6px" },
-            children: [
-              ...(a.status === "exact" ||
-              a.status === "skipped" ||
-              !a.oldExcerpt
-                ? [
-                    {
-                      tag: "div",
-                      namespace: "html",
-                      properties: { textContent: short(a.oldText) },
-                    },
-                  ]
-                : [
-                    excerptLine(getString("report-old"), a.oldExcerpt),
-                    excerptLine(getString("report-new"), a.newExcerpt),
-                  ]),
-              ...(a.message
-                ? [
-                    {
-                      tag: "div",
-                      namespace: "html",
-                      properties: { textContent: a.message },
-                      styles: { opacity: "0.6", fontStyle: "italic" },
-                    },
-                  ]
-                : []),
+            [
+              span(
+                getString(`status-${a.status}` as any) +
+                  (a.status === "skipped"
+                    ? ""
+                    : ` (${Math.round(a.score * 100)}%)`),
+                { color: STATUS_COLOR[a.status] },
+              ),
+              {
+                tag: "div",
+                namespace: "html",
+                styles: { opacity: "0.7" },
+                children: [
+                  ...(a.color ? [span("■ ", { color: a.color })] : []),
+                  span(a.type),
+                ],
+              },
             ],
-          },
+            { whiteSpace: "nowrap" },
+          ),
+          cell([span(`${a.oldPage} → ${a.newPage ?? "–"}`)], {
+            whiteSpace: "nowrap",
+          }),
+          cell([
+            ...(a.status === "exact" || a.status === "skipped" || !a.oldExcerpt
+              ? [
+                  {
+                    tag: "div",
+                    namespace: "html",
+                    properties: {
+                      textContent: short(a.oldText ?? a.oldExcerpt?.match),
+                    },
+                  },
+                ]
+              : [
+                  excerptLine(getString("report-old"), a.oldExcerpt),
+                  excerptLine(getString("report-new"), a.newExcerpt),
+                ]),
+            ...(a.comment
+              ? [
+                  {
+                    tag: "div",
+                    namespace: "html",
+                    properties: { textContent: `💬 ${short(a.comment)}` },
+                    styles: { opacity: "0.8" },
+                  },
+                ]
+              : []),
+            ...(a.message
+              ? [
+                  {
+                    tag: "div",
+                    namespace: "html",
+                    properties: { textContent: a.message },
+                    styles: { opacity: "0.6", fontStyle: "italic" },
+                  },
+                ]
+              : []),
+          ]),
         ],
       })),
     ],
   };
-  const data: Record<string, any> = {};
-  new ztoolkit.Dialog(3, 1)
+
+  /** Sets the decision of the rows whose status is in `statuses` */
+  const bulk = (label: string, decision: Decision, statuses: string[]) => ({
+    tag: "button",
+    namespace: "html",
+    attributes: { type: "button" },
+    properties: { textContent: label },
+    styles: { marginRight: "6px" },
+    listeners: [
+      {
+        type: "click",
+        listener: (e: Event) => {
+          const doc = (e.target as Element).ownerDocument!;
+          doc.querySelectorAll("select.pu-decision").forEach((el: Element) => {
+            const select = el as HTMLSelectElement;
+            if (statuses.includes(select.dataset.status!)) {
+              select.value = decision;
+            }
+          });
+        },
+      },
+    ],
+  });
+  const uncertain = ["fuzzy", "weak", "unmatched"];
+
+  new ztoolkit.Dialog(4, 1)
     .addCell(0, 0, {
       tag: "p",
       namespace: "html",
       properties: {
-        textContent:
-          getString("report-summary", {
-            args: {
-              count: report.annotations.length,
-              notes: report.notesUpdated,
-            },
-          }) +
-          (report.removedFromTarget
-            ? " " +
-              getString("report-removed", {
-                args: { count: report.removedFromTarget },
-              })
-            : ""),
+        textContent: getString("review-intro", {
+          args: { count: plan.results.size, mode: plan.options.mode },
+        }),
       },
+      styles: { maxWidth: "880px" },
     })
     .addCell(1, 0, {
       tag: "p",
@@ -452,20 +545,43 @@ function showReport(report: TransferReport) {
     .addCell(2, 0, {
       tag: "div",
       namespace: "html",
-      styles: { maxHeight: "60vh", overflow: "auto", maxWidth: "900px" },
+      children: [
+        bulk(getString("review-validate-all"), "validate", [
+          "exact",
+          ...uncertain,
+        ]),
+        bulk(getString("review-review-uncertain"), "review", uncertain),
+        bulk(getString("review-discard-unmatched"), "discard", ["unmatched"]),
+      ],
+    })
+    .addCell(3, 0, {
+      tag: "div",
+      namespace: "html",
+      styles: {
+        maxHeight: "60vh",
+        overflow: "auto",
+        width: "900px",
+        maxWidth: "90vw",
+      },
       children: [table],
     })
-    .addButton(getString("report-open"), "open")
-    .addButton(getString("report-close"), "close")
+    .addButton(getString("review-apply"), "apply")
+    .addButton(getString("review-apply-open"), "open")
+    .addButton(getString("dialog-cancel"), "cancel")
     .setDialogData(data)
-    .open(getString("report-title"), {
+    .open(getString("review-title"), {
       centerscreen: true,
       resizable: true,
       fitContent: true,
     });
-  data.unloadLock.promise.then(() => {
-    if (data._lastButtonId === "open") {
-      Zotero.Reader.open(report.target.id);
-    }
+  await data.unloadLock.promise;
+  if (data._lastButtonId !== "apply" && data._lastButtonId !== "open") {
+    return null;
+  }
+  const decisions = new Map<string, Decision>();
+  rows.forEach((a, i) => {
+    const d = data[bind(i)] as Decision | undefined;
+    if (d && a.status !== "skipped") decisions.set(a.oldKey, d);
   });
+  return { decisions, open: data._lastButtonId === "open" };
 }

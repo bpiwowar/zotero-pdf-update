@@ -28,13 +28,26 @@ selected PDFs) → **PDF Update → Transfer Annotations to Another Version…**
   uncertain get a `pdf-update:fuzzy`, `pdf-update:weak` or
   `pdf-update:unmatched` tag (filter on it in the annotations sidebar).
 
-A report lists every annotation with its status (exact, approximate,
-uncertain, not found); for non-exact ones it shows the old and new excerpts,
-with the matched text in bold.
+The annotations are then located in the new version and shown in a
+**review dialog** before anything is saved. For each annotation, choose:
+
+- **Validate**: transferred, without any review tag (default for exact
+  matches);
+- **Needs review**: transferred, tagged with its status if it is uncertain
+  (default for approximate / uncertain / not found);
+- **Discard**: not transferred (in move mode, it stays on the old PDF).
+
+Non-exact rows show the old and new excerpts with the matched text in bold;
+buttons set the decision of all rows at once (validate all, mark the
+uncertain ones for review, discard the ones not found).
+
+Highlights respect word boundaries: a highlight that started (or ended) at a
+word boundary does so in the new version too, even if the word changed
+("slow" → "slower"); a selection that cut a word keeps doing so.
 
 Annotations stored inside the PDF file itself (not created in Zotero) are
-skipped. Annotations whose text disappeared are still transferred (near the
-corresponding place), tagged `pdf-update:unmatched`.
+skipped. Annotations whose text disappeared are placed near the corresponding
+place (tagged `pdf-update:unmatched` unless validated), or can be discarded.
 
 ### Developer mode
 
@@ -59,7 +72,8 @@ made by hand (same rects, text, sort index and page labels).
    text is searched in the new one: exact occurrences are scored with their
    context and distance to the expected location; otherwise an approximate
    search (edit distance, Sellers' algorithm) runs around the expected
-   location.
+   location, and around the places where exact pieces of the text are found
+   (for passages that moved).
 4. For regions, the anchor words are located the same way, and the
    transform supported by the most (proximity-weighted) anchors is applied.
 
