@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (2026-11-26)
+
+### Features
+
+- Option to keep a copy of the annotations on the old version
+
 ## 0.1.0 (2026-11-26)
 
 ### Features
