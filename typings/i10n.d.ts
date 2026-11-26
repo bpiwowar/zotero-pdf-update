@@ -14,6 +14,7 @@ export type FluentMessageId =
   | 'dialog-help'
   | 'dialog-mode'
   | 'dialog-mode-copy'
+  | 'dialog-mode-keep'
   | 'dialog-mode-move'
   | 'dialog-run'
   | 'dialog-source'

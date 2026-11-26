@@ -207,6 +207,7 @@ export async function openTransferDialog(candidates: Zotero.Item[]) {
         attributes: { "data-bind": "mode", "data-prop": "value" },
         children: [
           option("move", getString("dialog-mode-move"), data.mode === "move"),
+          option("keep", getString("dialog-mode-keep"), data.mode === "keep"),
           option("copy", getString("dialog-mode-copy"), data.mode === "copy"),
         ],
       },
@@ -301,6 +302,7 @@ async function runTransfer(
           transferred: report.transferred,
           discarded: report.discarded,
           notes: report.notesUpdated,
+          kept: report.kept,
         },
       }),
       type: "success",

@@ -262,4 +262,47 @@ describe("annotation transfer", function () {
       annotations.find((a) => a.annotationText?.includes("forty")),
     );
   });
+
+  it("moves the annotations and keeps copies on the old version", async function () {
+    // v2 has 4 annotations (previous test): move them back to v1 (emptied)
+    // keeping copies on v2
+    const keysBefore = v2
+      .getAnnotations()
+      .map((a) => a.key)
+      .sort();
+    const positionsBefore = v2
+      .getAnnotations()
+      .map((a) => a.annotationPosition)
+      .sort();
+    const report = await transferAnnotations(v2, v1, {
+      mode: "keep",
+      updateNotes: false,
+      tagUncertain: true,
+      tagPrefix: "pdf-update",
+      clearTarget: true,
+    });
+    assert.equal(report.transferred, 4);
+    assert.equal(report.kept, 4);
+    // Originals (same keys) are now on v1
+    assert.deepEqual(
+      v1
+        .getAnnotations()
+        .map((a) => a.key)
+        .sort(),
+      keysBefore,
+    );
+    // Copies with the original geometry and no review tags stay on v2
+    const copies = v2.getAnnotations();
+    assert.lengthOf(copies, 4);
+    assert.deepEqual(
+      copies.map((a) => a.annotationPosition).sort(),
+      positionsBefore,
+    );
+    for (const c of copies) {
+      assert.notInclude(keysBefore, c.key);
+      assert.isEmpty(
+        c.getTags().filter((t) => t.tag.startsWith("pdf-update:")),
+      );
+    }
+  });
 });

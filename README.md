@@ -22,8 +22,13 @@ Right-click an item with two PDF attachments (or a PDF attachment, or two
 selected PDFs) → **PDF Update → Transfer Annotations to Another Version…**
 
 - **From / To**: by default, the annotated PDF → the most recent other one.
-- **Mode**: _move_ (default; annotations keep their keys, so notes, links and
-  sync history stay consistent) or _copy_ (the old PDF keeps its annotations).
+- **Mode**:
+  - _move_ (default): annotations keep their keys, so notes, links and sync
+    history follow them to the new version;
+  - _move, keeping a copy on the old version_: the same, and a copy of each
+    annotation (original geometry, new key) stays on the old PDF;
+  - _copy_: copies are created on the new version (notes keep referring to
+    the old one).
 - **Tag annotations that need a review**: annotations whose new location is
   uncertain get a `pdf-update:fuzzy`, `pdf-update:weak` or
   `pdf-update:unmatched` tag (filter on it in the annotations sidebar).

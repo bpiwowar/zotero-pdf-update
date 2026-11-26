@@ -7,6 +7,7 @@ dialog-source = From (old version)
 dialog-target = To (new version)
 dialog-mode = Mode
 dialog-mode-move = Move the annotations (keeps them in notes, links, sync)
+dialog-mode-keep = Move the annotations, keeping a copy on the old version
 dialog-mode-copy = Copy the annotations (the old PDF keeps its own)
 dialog-update-notes = Update notes quoting these annotations
 dialog-tag-uncertain = Tag annotations that need a review
@@ -27,11 +28,14 @@ status-skipped = Skipped
 report-old = Old:
 report-new = New:
 progress-saving = Saving…
-progress-done = { $transferred } annotation(s) transferred, { $discarded } discarded, { $notes } note(s) updated
+progress-done = { $transferred } annotation(s) transferred, { $discarded } discarded, { $notes } note(s) updated{ $kept ->
+    [0] {""}
+   *[other] , { $kept } copies kept on the old version
+}
 review-title = Review the Annotation Transfer
 review-intro = { $count } annotation(s) located in the new version. Nothing has been saved yet: check the uncertain ones and choose, for each, to validate it (transferred without review tag), keep it for review (transferred and tagged) or discard it ({ $mode ->
-    [move] it stays on the old version
-   *[other] it is not copied
+    [copy] it is not copied
+   *[other] it stays on the old version
 }).
 review-validate-all = Validate All
 review-review-uncertain = Mark Uncertain for Review

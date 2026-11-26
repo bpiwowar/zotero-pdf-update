@@ -16,17 +16,25 @@ import type {
 } from "../core/types";
 import { loadDocuments } from "./pdf";
 
-export type TransferMode = "move" | "copy";
+/**
+ * - move: the annotations are moved (keeping their keys, so that notes,
+ *   links and sync follow them)
+ * - keep: moved as well, but a copy stays on the old version
+ * - copy: copies are created on the new version (notes keep referring to
+ *   the old one)
+ */
+export type TransferMode = "move" | "keep" | "copy";
 
 /**
  * - validate: transfer, the location was checked (no review tag)
  * - review: transfer, with a review tag if the location is uncertain
- * - discard: do not transfer (in move mode, it stays on the old PDF)
+ * - discard: do not transfer (in move/keep mode, it stays on the old PDF)
  */
 export type Decision = "validate" | "review" | "discard";
 
 export interface TransferOptions {
-  /** Move the annotations (keeping their keys) or copy them */
+  /** Move the annotations (keeping their keys), possibly keeping a copy on
+   * the old version, or copy them */
   mode: TransferMode;
   /** Update the notes that quote the transferred annotations */
   updateNotes: boolean;
@@ -73,6 +81,8 @@ export interface TransferReport {
   annotations: (TransferredAnnotation & { decision?: Decision })[];
   transferred: number;
   discarded: number;
+  /** Copies left on the old version ("keep" mode) */
+  kept: number;
   notesUpdated: number;
   removedFromTarget: number;
 }
@@ -210,6 +220,7 @@ export async function applyTransfer(
     annotations: [],
     transferred: 0,
     discarded: 0,
+    kept: 0,
     notesUpdated: 0,
     removedFromTarget: 0,
   };
@@ -238,8 +249,18 @@ export async function applyTransfer(
       report.annotations.push({ ...entry, decision });
       continue;
     }
+    if (options.mode === "keep") {
+      // Copy left on the old version, with the original geometry
+      const backup = copyAnnotation(item, source);
+      backup.annotationPosition = item.annotationPosition;
+      backup.annotationSortIndex = item.annotationSortIndex;
+      backup.annotationPageLabel = item.annotationPageLabel;
+      for (const tag of tags) backup.removeTag(tag);
+      await backup.saveTx({ skipSelect: true } as any);
+      report.kept++;
+    }
     const annotation =
-      options.mode === "move" ? item : copyAnnotation(item, target);
+      options.mode === "copy" ? copyAnnotation(item, target) : item;
     annotation.parentID = target.id;
     annotation.annotationPosition = JSON.stringify(r.position);
     annotation.annotationSortIndex = r.sortIndex;
@@ -279,9 +300,13 @@ export async function applyTransfer(
       });
     }
   }
-  if (moved.size) {
+  const render = [
+    ...(moved.size ? [target] : []),
+    ...(report.kept ? [source] : []),
+  ];
+  for (const attachment of render) {
     try {
-      await Zotero.PDFWorker.renderAttachmentAnnotations(target.id);
+      await Zotero.PDFWorker.renderAttachmentAnnotations(attachment.id);
     } catch (e) {
       Zotero.logError(e as Error);
     }
