@@ -1,7 +1,7 @@
 {
   "name": "zotero-pdf-update",
   "type": "module",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Transfer Zotero annotations from a PDF to a newer version of the same document",
   "config": {
     "addonName": "PDF Update",
