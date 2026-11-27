@@ -1,5 +1,4 @@
 import { initLocale } from "./utils/locale";
-import { createZToolkit } from "./utils/ztoolkit";
 import { registerMenu, unregisterMenu } from "./modules/ui";
 import { config } from "../package.json";
 
@@ -31,15 +30,16 @@ async function onStartup() {
 }
 
 async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
-  // Create ztoolkit for every window
-  addon.data.ztoolkit = createZToolkit();
+  // Zotero 11 can have several main windows open at once: the toolkit is
+  // shared (created once in the Addon constructor) and must not be replaced
+  // or torn down per window.
   win.MozXULElement.insertFTLIfNeeded(
     `${addon.data.config.addonRef}-mainWindow.ftl`,
   );
 }
 
 async function onMainWindowUnload(_win: Window): Promise<void> {
-  ztoolkit.unregisterAll();
+  // Nothing per-window to clean up; global cleanup happens in onShutdown.
 }
 
 function onShutdown(): void {
